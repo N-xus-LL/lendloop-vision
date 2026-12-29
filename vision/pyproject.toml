@@ -1,0 +1,27 @@
+[project]
+name = "ll-vision"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "torch==2.10.0",
+    "torchvision==0.25.0",
+    "pillow>=11",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34",
+    "python-multipart>=0.0.20",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "httpx2"]
+
+[tool.uv]
+environments = ["sys_platform == 'win32' or sys_platform == 'linux'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
