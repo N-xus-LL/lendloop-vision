@@ -77,12 +77,17 @@ uv run --locked python -m uvicorn llvision.api:app --host 127.0.0.1 --port 8000
 
 ## Prepare the dataset
 
-The inspected local raw directory contained **717 public JPEG files** across
-`tools_diy` (180), `outdoor_travel` (180), `educational` (177) and
-`games_entertainment` (180). These are unverified raw counts. Data is ignored
-by Git, so another checkout may have different files or none at all.
+Data is ignored by Git, so another checkout may have different files or none at all.
 The public image aggregator was absent from this checkout. Obtain its output
 and source records separately. Training never downloads or splits raw data.
+
+### Create the dataset splits
+
+```sh
+uv run --locked python -m llvision.data split --source ../Data/Cleaned --output ../Data/Prepared --train-ratio 0.60 --validation-ratio 0.20 --test-ratio 0.20 --expected-per-class 180 --seed 42
+```
+
+Splits the cleaned images into training (60%), validation (20%) and test (20%) sets. It uses the item names in the filenames to distribute different item types across the splits and creates a split_manifest.csv documenting the result.
 
 ### Collection targets
 
@@ -174,6 +179,32 @@ The classifier trains with Adam and cross-entropy over seven logits.
 The feature extractor stays frozen in evaluation mode, including BatchNorm.
 Each epoch reports sample-averaged loss and accuracy for both splits.
 The first epoch achieving the highest validation accuracy wins.
+
+### Fine-tune the baseline
+
+```sh
+uv run --locked python -m llvision.train --data ../Data/Prepared --fine-tune-from artifacts/baseline.pt --epochs 5 --batch-size 16 --classifier-lr 0.0001 --backbone-lr 0.00001 --unfreeze-last 2 --seed 42 --checkpoint artifacts/finetuned.pt
+```
+
+### Evaluate the baseline on validation data
+
+```sh
+uv run --locked python -m llvision.evaluate --data ../Data/Prepared --split validation --checkpoints artifacts/baseline.pt --output-dir artifacts/baseline_validation
+```
+
+Evaluates a saved checkpoint using top-1 accuracy, Macro-F1, per-category precision/recall/F1 and a confusion matrix. Creates an HTML report, JSON metrics file and CSV with individual predictions.
+
+```sh
+uv run --locked python -m llvision.evaluate --data ../Data/Prepared --split test --checkpoints artifacts/selected_model.pt --output-dir artifacts/final_test
+```
+
+Evaluates the selected model on the independent test split and generates the same metrics and reports.
+
+```sh
+uv run --locked python -m llvision.evaluate --data ../Data/Prepared --split validation --checkpoints artifacts/baseline.pt artifacts/finetuned.pt --output-dir artifacts/validation_comparison
+```
+
+Evaluates multiple saved checkpoints on the same validation images, making it easier to compare the initial and fine-tuned models.
 
 ### Share and reload a checkpoint
 

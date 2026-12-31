@@ -8,7 +8,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from .data import WEIGHTS, prepared_splits
-from .model import METADATA, build_model, select_device
+from .model import METADATA, build_model, load_model, select_device
 
 
 def run_epoch(model, loader, device, optimizer=None):
@@ -73,15 +73,117 @@ def train(data: Path, checkpoint: Path, epochs=5, batch_size=16, lr=0.001,
             print(f"Saved {checkpoint}")
 
 
+def fine_tune(data: Path, source_checkpoint: Path, checkpoint: Path,
+              epochs=5, batch_size=16, classifier_lr=0.0001,
+              backbone_lr=0.00001, unfreeze_last=2, seed=42, *, synthetic=False):
+    if epochs < 1 or batch_size < 1 or not math.isfinite(classifier_lr) or classifier_lr <= 0:
+        raise ValueError("Epochs, batch size and classifier learning rate must be positive")
+    if not math.isfinite(backbone_lr) or backbone_lr <= 0:
+        raise ValueError("Backbone learning rate must be positive")
+    if unfreeze_last < 1:
+        raise ValueError("unfreeze_last must be at least 1")
+    if checkpoint.suffix not in {".pt", ".pth"}:
+        raise ValueError("Choose a .pt or .pth checkpoint path")
+    if not source_checkpoint.is_file():
+        raise FileNotFoundError(f"Baseline checkpoint does not exist: {source_checkpoint}")
+    if source_checkpoint.suffix not in {".pt", ".pth"}:
+        raise ValueError("The source checkpoint must have a .pt or .pth extension")
+    if source_checkpoint.resolve() == checkpoint.resolve():
+        raise ValueError("Use a different output checkpoint so the baseline is preserved")
+
+    random.seed(seed)
+    torch.manual_seed(seed)
+    training, validation = prepared_splits(data)
+    train_loader = DataLoader(training, batch_size=batch_size, shuffle=True)
+    val_loader = DataLoader(validation, batch_size=batch_size)
+    device = torch.device("cpu") if synthetic else select_device()
+
+    # load_model checks the architecture, ordered classes, preprocessing and weights.
+    model = load_model(source_checkpoint, device, allow_synthetic=synthetic)
+    feature_modules = list(model.features.children())
+    if unfreeze_last > len(feature_modules):
+        raise ValueError(
+            f"unfreeze_last={unfreeze_last} exceeds the {len(feature_modules)} feature modules"
+        )
+
+    model.features.requires_grad_(False)
+    for module in feature_modules[-unfreeze_last:]:
+        module.requires_grad_(True)
+    model.classifier.requires_grad_(True)
+
+    backbone_parameters = [p for p in model.features.parameters() if p.requires_grad]
+    optimizer = torch.optim.Adam([
+        {"params": model.classifier.parameters(), "lr": classifier_lr},
+        {"params": backbone_parameters, "lr": backbone_lr},
+    ])
+
+    print(
+        f"device={device} train={len(training)} validation={len(validation)} "
+        f"fine_tune_from={source_checkpoint} unfreeze_last={unfreeze_last} "
+        f"classifier_lr={classifier_lr:g} backbone_lr={backbone_lr:g}"
+    )
+    best = -1.0
+    for epoch in range(1, epochs + 1):
+        loss, accuracy = run_epoch(model, train_loader, device, optimizer)
+        val_loss, val_accuracy = run_epoch(model, val_loader, device)
+        print(f"epoch={epoch} train_loss={loss:.5f} train_accuracy={accuracy:.4f} "
+              f"val_loss={val_loss:.5f} val_accuracy={val_accuracy:.4f}")
+        if val_accuracy > best:
+            best = val_accuracy
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({
+                **METADATA,
+                "weights": None if synthetic else WEIGHTS.name,
+                "state_dict": model.state_dict(),
+                "epoch": epoch,
+                "val_loss": val_loss,
+                "val_accuracy": val_accuracy,
+                "seed": seed,
+                "batch_size": batch_size,
+                "lr": classifier_lr,
+                "fine_tuned_from": str(source_checkpoint),
+                "classifier_lr": classifier_lr,
+                "backbone_lr": backbone_lr,
+                "unfrozen_feature_modules": unfreeze_last,
+            }, checkpoint)
+            print(f"Saved {checkpoint}")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Train the LL-Vision baseline")
+    parser = argparse.ArgumentParser(description="Train or fine-tune the LL-Vision classifier")
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, default=Path("artifacts/baseline.pt"))
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--seed", type=int, default=42)
-    train(**vars(parser.parse_args()))
+    parser.add_argument("--fine-tune-from", type=Path)
+    parser.add_argument("--unfreeze-last", type=int, default=2)
+    parser.add_argument("--classifier-lr", type=float, default=0.0001)
+    parser.add_argument("--backbone-lr", type=float, default=0.00001)
+    args = parser.parse_args()
+
+    if args.fine_tune_from is None:
+        train(**{
+            "data": args.data,
+            "checkpoint": args.checkpoint,
+            "epochs": args.epochs,
+            "batch_size": args.batch_size,
+            "lr": args.lr,
+            "seed": args.seed,
+        })
+    else:
+        fine_tune(
+            data=args.data,
+            source_checkpoint=args.fine_tune_from,
+            checkpoint=args.checkpoint,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            classifier_lr=args.classifier_lr,
+            backbone_lr=args.backbone_lr,
+            unfreeze_last=args.unfreeze_last,
+            seed=args.seed,
+        )
 
 
 if __name__ == "__main__":
