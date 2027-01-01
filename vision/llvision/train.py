@@ -1,6 +1,7 @@
 import argparse
 import math
 import random
+import json
 from pathlib import Path
 
 import torch
@@ -10,6 +11,67 @@ from torch.utils.data import DataLoader
 from .data import WEIGHTS, prepared_splits
 from .model import METADATA, build_model, load_model, select_device
 
+def _history_path(checkpoint: Path) -> Path:
+    return checkpoint.with_name(f"{checkpoint.stem}.history.json")
+
+
+def _save_history(path: Path, history: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(
+        json.dumps(history, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(path)
+
+
+def _new_history(
+    *,
+    mode: str,
+    data: Path,
+    checkpoint: Path,
+    epochs: int,
+    batch_size: int,
+    seed: int,
+    learning_rates: dict[str, float],
+    source_checkpoint: Path | None = None,
+    unfreeze_last: int | None = None,
+) -> dict:
+    return {
+        "format_version": 1,
+        "mode": mode,
+        "dataset": str(data),
+        "checkpoint": str(checkpoint),
+        "source_checkpoint": str(source_checkpoint) if source_checkpoint else None,
+        "configuration": {
+            "requested_epochs": epochs,
+            "batch_size": batch_size,
+            "seed": seed,
+            "learning_rates": learning_rates,
+            "unfreeze_last": unfreeze_last,
+        },
+        "best_epoch": None,
+        "best_validation_accuracy": None,
+        "epochs": [],
+    }
+
+
+def _record_epoch(
+    history: dict,
+    *,
+    epoch: int,
+    train_loss: float,
+    train_accuracy: float,
+    validation_loss: float,
+    validation_accuracy: float,
+) -> None:
+    history["epochs"].append({
+        "epoch": epoch,
+        "train_loss": float(train_loss),
+        "train_accuracy": float(train_accuracy),
+        "validation_loss": float(validation_loss),
+        "validation_accuracy": float(validation_accuracy),
+    })
 
 def run_epoch(model, loader, device, optimizer=None):
     training = optimizer is not None
@@ -50,14 +112,34 @@ def train(data: Path, checkpoint: Path, epochs=5, batch_size=16, lr=0.001,
     print(f"device={device} train={len(training)} validation={len(validation)} synthetic={synthetic}")
     model = build_model(pretrained=not synthetic).to(device)
     optimizer = torch.optim.Adam(model.classifier.parameters(), lr=lr)
+    history_path = _history_path(checkpoint)
+    history = _new_history(
+        mode="baseline",
+        data=data,
+        checkpoint=checkpoint,
+        epochs=epochs,
+        batch_size=batch_size,
+        seed=seed,
+        learning_rates={"classifier": lr},
+    )
     best = -1.0
     for epoch in range(1, epochs + 1):
         loss, accuracy = run_epoch(model, train_loader, device, optimizer)
         val_loss, val_accuracy = run_epoch(model, val_loader, device)
         print(f"epoch={epoch} train_loss={loss:.5f} train_accuracy={accuracy:.4f} "
               f"val_loss={val_loss:.5f} val_accuracy={val_accuracy:.4f}")
+        _record_epoch(
+            history,
+            epoch=epoch,
+            train_loss=loss,
+            train_accuracy=accuracy,
+            validation_loss=val_loss,
+            validation_accuracy=val_accuracy,
+        )
         if val_accuracy > best:
             best = val_accuracy
+            history["best_epoch"] = epoch
+            history["best_validation_accuracy"] = float(val_accuracy)
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             torch.save({
                 **METADATA,
@@ -71,6 +153,9 @@ def train(data: Path, checkpoint: Path, epochs=5, batch_size=16, lr=0.001,
                 "lr": lr,
             }, checkpoint)
             print(f"Saved {checkpoint}")
+        _save_history(history_path, history)
+
+    print(f"Training history: {history_path}")
 
 
 def fine_tune(data: Path, source_checkpoint: Path, checkpoint: Path,
@@ -122,14 +207,39 @@ def fine_tune(data: Path, source_checkpoint: Path, checkpoint: Path,
         f"fine_tune_from={source_checkpoint} unfreeze_last={unfreeze_last} "
         f"classifier_lr={classifier_lr:g} backbone_lr={backbone_lr:g}"
     )
+    history_path = _history_path(checkpoint)
+    history = _new_history(
+        mode="fine_tuning",
+        data=data,
+        checkpoint=checkpoint,
+        epochs=epochs,
+        batch_size=batch_size,
+        seed=seed,
+        learning_rates={
+            "classifier": classifier_lr,
+            "backbone": backbone_lr,
+        },
+        source_checkpoint=source_checkpoint,
+        unfreeze_last=unfreeze_last,
+    )
     best = -1.0
     for epoch in range(1, epochs + 1):
         loss, accuracy = run_epoch(model, train_loader, device, optimizer)
         val_loss, val_accuracy = run_epoch(model, val_loader, device)
         print(f"epoch={epoch} train_loss={loss:.5f} train_accuracy={accuracy:.4f} "
               f"val_loss={val_loss:.5f} val_accuracy={val_accuracy:.4f}")
+        _record_epoch(
+            history,
+            epoch=epoch,
+            train_loss=loss,
+            train_accuracy=accuracy,
+            validation_loss=val_loss,
+            validation_accuracy=val_accuracy,
+        )
         if val_accuracy > best:
             best = val_accuracy
+            history["best_epoch"] = epoch
+            history["best_validation_accuracy"] = float(val_accuracy)
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             torch.save({
                 **METADATA,
@@ -147,6 +257,9 @@ def fine_tune(data: Path, source_checkpoint: Path, checkpoint: Path,
                 "unfrozen_feature_modules": unfreeze_last,
             }, checkpoint)
             print(f"Saved {checkpoint}")
+        _save_history(history_path, history)
+
+    print(f"Fine-tuning history: {history_path}")
 
 
 def main():

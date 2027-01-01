@@ -84,7 +84,7 @@ and source records separately. Training never downloads or splits raw data.
 ### Create the dataset splits
 
 ```sh
-uv run --locked python -m llvision.data split --source ../Data/Cleaned --output ../Data/Prepared --train-ratio 0.60 --validation-ratio 0.20 --test-ratio 0.20 --expected-per-class 180 --seed 42
+uv run --locked python -m llvision.data split --source ../Data/Cleaned --output ../Data/Prepared --train-ratio 0.60 --validation-ratio 0.20 --test-ratio 0.20 --expected-per-class 300 --seed 42
 ```
 
 Splits the cleaned images into training (60%), validation (20%) and test (20%) sets. It uses the item names in the filenames to distribute different item types across the splits and creates a split_manifest.csv documenting the result.

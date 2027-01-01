@@ -229,7 +229,7 @@ def create_splits(
     train_ratio: float = 0.60,
     validation_ratio: float = 0.20,
     test_ratio: float = 0.20,
-    expected_per_class: int | None = 180,
+    expected_per_class: int | None = 300,
     seed: int = 42,
 ) -> Path:
     ratios = _validate_split_ratios(train_ratio, validation_ratio, test_ratio)
@@ -366,7 +366,7 @@ def _main() -> None:
     split_parser.add_argument("--train-ratio", type=float, default=0.60)
     split_parser.add_argument("--validation-ratio", type=float, default=0.20)
     split_parser.add_argument("--test-ratio", type=float, default=0.20)
-    split_parser.add_argument("--expected-per-class", type=int, default=180,
+    split_parser.add_argument("--expected-per-class", type=int, default=300,
                               help="Expected image count per category; use 0 to disable")
     split_parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()

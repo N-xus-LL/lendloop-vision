@@ -2,6 +2,7 @@ import argparse
 import csv
 import html
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -74,6 +75,180 @@ def _percentage(value: float) -> str:
     return f"{value * 100:.2f}%"
 
 
+def _load_training_history(checkpoint: Path) -> tuple[dict | None, Path]:
+    path = checkpoint.with_name(f"{checkpoint.stem}.history.json")
+    if not path.is_file():
+        return None, path
+
+    try:
+        history = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not read training history {path}: {exc}") from exc
+
+    if not isinstance(history, dict) or not isinstance(history.get("epochs"), list):
+        raise ValueError(f"Invalid training history format: {path}")
+
+    required = (
+        "epoch", "train_loss", "train_accuracy",
+        "validation_loss", "validation_accuracy",
+    )
+    for row in history["epochs"]:
+        if not isinstance(row, dict) or any(key not in row for key in required):
+            raise ValueError(f"Invalid epoch entry in training history: {path}")
+        for key in required:
+            value = row[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"Invalid {key} value in training history: {path}")
+            if not math.isfinite(value):
+                raise ValueError(f"Non-finite {key} value in training history: {path}")
+    return history, path
+
+
+def _line_chart_svg(
+    title: str,
+    epochs: list[int],
+    training_values: list[float],
+    validation_values: list[float],
+    *,
+    percentage: bool = False,
+) -> str:
+    if not epochs:
+        return '<p class="note">No epoch history was recorded.</p>'
+
+    width, height = 760, 300
+    left, right, top, bottom = 64, 24, 42, 48
+    plot_width = width - left - right
+    plot_height = height - top - bottom
+
+    all_values = training_values + validation_values
+    y_min = 0.0
+    y_max = 1.0 if percentage else max(all_values, default=1.0) * 1.12
+    if y_max <= 0:
+        y_max = 1.0
+
+    def x_position(index: int) -> float:
+        if len(epochs) == 1:
+            return left + plot_width / 2
+        return left + index * plot_width / (len(epochs) - 1)
+
+    def y_position(value: float) -> float:
+        bounded = min(max(value, y_min), y_max)
+        return top + (y_max - bounded) * plot_height / (y_max - y_min)
+
+    def points(values: list[float]) -> str:
+        return " ".join(
+            f"{x_position(index):.1f},{y_position(value):.1f}"
+            for index, value in enumerate(values)
+        )
+
+    grid = []
+    for tick in range(6):
+        value = y_min + (y_max - y_min) * tick / 5
+        y = y_position(value)
+        label = f"{value * 100:.0f}%" if percentage else f"{value:.2f}"
+        grid.append(
+            f'<line x1="{left}" y1="{y:.1f}" x2="{width-right}" y2="{y:.1f}" '
+            'stroke="#e2e8f0" stroke-width="1"/>'
+            f'<text x="{left-10}" y="{y+4:.1f}" text-anchor="end" '
+            f'font-size="11" fill="#526071">{label}</text>'
+        )
+
+    x_ticks = []
+    tick_indices = sorted(set(
+        [0, len(epochs) - 1] +
+        list(range(0, len(epochs), max(1, math.ceil(len(epochs) / 8))))
+    ))
+    for index in tick_indices:
+        x = x_position(index)
+        x_ticks.append(
+            f'<text x="{x:.1f}" y="{height-18}" text-anchor="middle" '
+            f'font-size="11" fill="#526071">{epochs[index]}</text>'
+        )
+
+    train_color = "#2878b5"
+    validation_color = "#df7b32"
+    train_points = points(training_values)
+    validation_points = points(validation_values)
+    markers = []
+    for index, value in enumerate(training_values):
+        markers.append(
+            f'<circle cx="{x_position(index):.1f}" cy="{y_position(value):.1f}" '
+            f'r="3.2" fill="{train_color}"/>'
+        )
+    for index, value in enumerate(validation_values):
+        markers.append(
+            f'<circle cx="{x_position(index):.1f}" cy="{y_position(value):.1f}" '
+            f'r="3.2" fill="{validation_color}"/>'
+        )
+
+    parts = [
+        f'<svg class="curve" role="img" aria-label="{html.escape(title)}" '
+        f'viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg">',
+        f'<text x="{left}" y="22" font-size="15" font-weight="600" fill="#202733">'
+        f'{html.escape(title)}</text>',
+        "".join(grid),
+        f'<line x1="{left}" y1="{top}" x2="{left}" y2="{height-bottom}" stroke="#718096"/>',
+        f'<line x1="{left}" y1="{height-bottom}" x2="{width-right}" y2="{height-bottom}" stroke="#718096"/>',
+        "".join(x_ticks),
+        f'<polyline points="{train_points}" fill="none" stroke="{train_color}" '
+        'stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>',
+        f'<polyline points="{validation_points}" fill="none" stroke="{validation_color}" '
+        'stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>',
+        "".join(markers),
+        f'<g transform="translate({left}, {height-4})">',
+        f'<line x1="0" y1="0" x2="22" y2="0" stroke="{train_color}" stroke-width="3"/>',
+        '<text x="29" y="1" font-size="11" fill="#364152">Training</text>',
+        f'<line x1="112" y1="0" x2="134" y2="0" stroke="{validation_color}" stroke-width="3"/>',
+        '<text x="141" y="1" font-size="11" fill="#364152">Validation</text>',
+        '</g></svg>',
+    ]
+    return "".join(parts)
+
+
+def _training_history_html(history: dict | None, expected_path: Path) -> str:
+    if history is None:
+        return (
+            '<h3>Training history</h3><p class="note">'
+            'No training-history file was found.'
+            'Retrain this checkpoint to generate learning curves.'
+            f'Expected sidecar: <code>{html.escape(expected_path.name)}</code>.'
+            '</p>'
+        )
+
+    rows = history["epochs"]
+    if not rows:
+        return '<h3>Training history</h3><p class="note">No completed epochs were recorded.</p>'
+
+    epochs = [int(row["epoch"]) for row in rows]
+    loss_chart = _line_chart_svg(
+        "Loss by epoch",
+        epochs,
+        [float(row["train_loss"]) for row in rows],
+        [float(row["validation_loss"]) for row in rows],
+    )
+    accuracy_chart = _line_chart_svg(
+        "Accuracy by epoch",
+        epochs,
+        [float(row["train_accuracy"]) for row in rows],
+        [float(row["validation_accuracy"]) for row in rows],
+        percentage=True,
+    )
+    mode = html.escape(str(history.get("mode", "training")))
+    best_epoch = history.get("best_epoch")
+    best_text = (
+        f"Best validation-accuracy checkpoint: epoch {best_epoch}."
+        if best_epoch is not None else "No best checkpoint epoch was recorded."
+    )
+    return (
+        '<h3>Training history</h3>'
+        f'<p class="note">Mode: {mode}. {html.escape(best_text)} '
+        f'{len(rows)} completed epochs recorded.</p>'
+        '<div class="curves">'
+        f'<div>{loss_chart}</div><div>{accuracy_chart}</div>'
+        '</div>'
+    )
+
+
 def _confusion_table(matrix: list[list[int]]) -> str:
     keys = [key for key, _ in CLASSES]
     maximum = max((max(row) for row in matrix), default=0)
@@ -111,6 +286,13 @@ def build_html_report(split_name: str, results: list[dict]) -> str:
             "</tr>"
             for item in metrics["per_class"]
         )
+        history_path = result.get(
+            "history_path",
+            Path(result["checkpoint"]).with_name(
+                f"{Path(result['checkpoint']).stem}.history.json"
+            ),
+        )
+        history_html = _training_history_html(result.get("history"), history_path)
         sections.append(
             f'<section><h2>{html.escape(result["checkpoint"])}</h2>'
             '<div class="summary">'
@@ -118,6 +300,7 @@ def build_html_report(split_name: str, results: list[dict]) -> str:
             f'<div><span>Macro-F1</span><strong>{_percentage(metrics["macro_f1"])}</strong></div>'
             f'<div><span>Images evaluated</span><strong>{metrics["sample_count"]}</strong></div>'
             '</div>'
+            f'{history_html}'
             '<h3>Per-category metrics</h3>'
             '<div class="table-wrap"><table><thead><tr>'
             '<th>Category</th><th>Images</th><th>Precision</th><th>Recall</th><th>F1</th>'
@@ -181,7 +364,8 @@ def evaluate_checkpoints(data: Path, split_name: str, checkpoints: list[Path],
         model = load_model(checkpoint, device)
         actual, predicted, confidence = predict(model, loader, device)
         metrics = calculate_metrics(actual, predicted, len(CLASSES))
-        results.append({"checkpoint": str(checkpoint), "label": label, "metrics": metrics})
+        history, history_path = _load_training_history(checkpoint)
+        results.append({"checkpoint": str(checkpoint), "label": label, "metrics": metrics, "history": history, "history_path": history_path})
 
         prediction_path = output_dir / f"predictions_{label}.csv"
         with prediction_path.open("w", newline="", encoding="utf-8") as file:
@@ -202,7 +386,15 @@ def evaluate_checkpoints(data: Path, split_name: str, checkpoints: list[Path],
         "split": split_name,
         "image_count": len(dataset),
         "class_order": [key for key, _ in CLASSES],
-        "results": results,
+        "results": [
+            {
+                "checkpoint": result["checkpoint"],
+                "label": result["label"],
+                "metrics": result["metrics"],
+                "training_history": result["history"],
+            }
+            for result in results
+        ],
     }, indent=2), encoding="utf-8")
     report_path = output_dir / "index.html"
     report_path.write_text(build_html_report(split_name, results), encoding="utf-8")
@@ -213,7 +405,7 @@ def evaluate_checkpoints(data: Path, split_name: str, checkpoints: list[Path],
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Evaluate saved LL-Vision checkpoints on validation or test images"
+        description="Evaluate saved checkpoints on validation or test images"
     )
     parser.add_argument("--data", type=Path, required=True,
                         help="Parent folder containing train/, validation/ and test/")
